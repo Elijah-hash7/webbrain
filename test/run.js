@@ -319,6 +319,33 @@ class LoopDetectorShim {
     }
     return { kind: 'nudge' };
   }
+  // Mirror agent.js _detectApiShortcut (issue #189). Strict matching only:
+  // same tab, exact url+method repeated, request must land within
+  // WINDOW_MS after the click that triggered it.
+  _detectApiShortcut(tabId, loop, buf) {
+    if (loop.type !== 'repeat') return null;
+    if (!['click', 'click_ax'].includes(loop.name)) return null;
+    const apiRequests = globalThis.__webbrainApiRequests?.get(tabId);
+    if (!apiRequests || apiRequests.length === 0) return null;
+
+    const clickTimes = buf.filter(e => e.key === loop.key).map(e => e.ts);
+    if (clickTimes.length < 2) return null;
+
+    const WINDOW_MS = 3000;
+    let candidate = null;
+    let matches = 0;
+    for (const clickTs of clickTimes) {
+      const hit = apiRequests.find(r =>
+        r.ts >= clickTs && r.ts <= clickTs + WINDOW_MS &&
+        (!candidate || (r.url === candidate.url && r.method === candidate.method))
+      );
+      if (!hit) continue;
+      if (!candidate) candidate = { url: hit.url, method: hit.method };
+      matches++;
+    }
+    if (!candidate || matches < 2) return null;
+    return { url: candidate.url, method: candidate.method, occurrences: matches };
+  }
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -596,6 +623,116 @@ test('tabs are isolated from each other', () => {
   d._checkLoop(10, 'click', { selector: '#x' }, { success: true });
   const result = d._checkLoop(20, 'click', { selector: '#x' }, { success: true });
   assert.equal(result.kind, 'none');
+});
+
+// ────────────────────────────────────────────────────────────────────────
+// API shortcut detection tests (issue #189 — mutation API observer
+// shortcutter). _detectApiShortcut reads globalThis.__webbrainApiRequests,
+// the Map populated by the webRequest listener in background.js.
+// ────────────────────────────────────────────────────────────────────────
+
+console.log('\napi shortcut detection');
+
+// Builds a repeat-loop {loop, buf} pair the same way real agent.js would:
+// 3 identical calls recorded via _recordCall, then run through _detectLoop.
+// Click timestamps are then pinned to deterministic offsets from a fixed
+// base — real Date.now() calls in a tight loop can land in the same
+// millisecond (or a few ms apart), which would make window-boundary
+// assertions flaky. tsOffsets defaults to all-zero (one indistinguishable
+// burst), matching how real "click Next 3x fast" bursts behave.
+function buildClickRepeatLoop(d, tabId, { toolName = 'click', args = { selector: '#next' }, tsOffsets = [0, 0, 0] } = {}) {
+  let buf;
+  for (let i = 0; i < 3; i++) {
+    buf = d._recordCall(tabId, toolName, args, { success: true });
+  }
+  const base = buf[0].ts;
+  buf.forEach((c, i) => { c.ts = base + tsOffsets[i]; });
+  const loop = d._detectLoop(buf);
+  return { loop, buf };
+}
+
+test('api shortcut: match found across repeated clicks', () => {
+  const d = new LoopDetectorShim();
+  const tab = 200;
+  const { loop, buf } = buildClickRepeatLoop(d, tab);
+  globalThis.__webbrainApiRequests = new Map([
+    [tab, buf.map(c => ({ url: 'https://api.example.com/items?page=2', method: 'GET', ts: c.ts + 200 }))],
+  ]);
+  const result = d._detectApiShortcut(tab, loop, buf);
+  assert.deepEqual(result, { url: 'https://api.example.com/items?page=2', method: 'GET', occurrences: 3 });
+});
+
+test('api shortcut: no match when no request resembles the clicks', () => {
+  const d = new LoopDetectorShim();
+  const tab = 201;
+  // Space the click timestamps 5s apart so each click's 3s window is
+  // disjoint from the others — otherwise a single one-off request could
+  // spuriously satisfy multiple overlapping windows.
+  const { loop, buf } = buildClickRepeatLoop(d, tab, { tsOffsets: [0, 5000, 10000] });
+  globalThis.__webbrainApiRequests = new Map([
+    [tab, buf.map((c, i) => ({ url: `https://cdn.example.com/unrelated-${i}.png`, method: 'GET', ts: c.ts + 200 }))],
+  ]);
+  assert.equal(d._detectApiShortcut(tab, loop, buf), null);
+});
+
+test('api shortcut: no match when no requests were captured for the tab at all', () => {
+  const d = new LoopDetectorShim();
+  const tab = 202;
+  const { loop, buf } = buildClickRepeatLoop(d, tab);
+  globalThis.__webbrainApiRequests = new Map(); // tab not present
+  assert.equal(d._detectApiShortcut(tab, loop, buf), null);
+});
+
+test('api shortcut: non-click tool name never yields a shortcut', () => {
+  const d = new LoopDetectorShim();
+  const tab = 203;
+  // Repeat loop on read_page, not click/click_ax.
+  const { loop, buf } = buildClickRepeatLoop(d, tab, { toolName: 'read_page', args: {} });
+  globalThis.__webbrainApiRequests = new Map([
+    [tab, buf.map(c => ({ url: 'https://api.example.com/items?page=2', method: 'GET', ts: c.ts + 200 }))],
+  ]);
+  assert.equal(d._detectApiShortcut(tab, loop, buf), null);
+});
+
+test('api shortcut: request outside the 3s window is ignored', () => {
+  const d = new LoopDetectorShim();
+  const tab = 204;
+  const { loop, buf } = buildClickRepeatLoop(d, tab);
+  // 5s after each click — well past WINDOW_MS (3s), so none should count.
+  globalThis.__webbrainApiRequests = new Map([
+    [tab, buf.map(c => ({ url: 'https://api.example.com/items?page=2', method: 'GET', ts: c.ts + 5000 }))],
+  ]);
+  assert.equal(d._detectApiShortcut(tab, loop, buf), null);
+});
+
+test('api shortcut: POST/PATCH/DELETE requests are captured too, not just GET', () => {
+  // Maintainer-confirmed behavior: the observer/matcher must not discriminate
+  // by HTTP method — mutation methods should shortcut just as readily as GET.
+  for (const method of ['POST', 'PATCH', 'DELETE']) {
+    const d = new LoopDetectorShim();
+    const tab = 300 + ['POST', 'PATCH', 'DELETE'].indexOf(method);
+    const { loop, buf } = buildClickRepeatLoop(d, tab);
+    globalThis.__webbrainApiRequests = new Map([
+      [tab, buf.map(c => ({ url: 'https://api.example.com/items/5', method, ts: c.ts + 200 }))],
+    ]);
+    const result = d._detectApiShortcut(tab, loop, buf);
+    assert.deepEqual(result, { url: 'https://api.example.com/items/5', method, occurrences: 3 }, `expected ${method} to be detected`);
+  }
+});
+
+test('api shortcut: chrome and firefox Agent prototypes behave identically (parity)', () => {
+  const d = new LoopDetectorShim();
+  const tab = 400;
+  const { loop, buf } = buildClickRepeatLoop(d, tab);
+  globalThis.__webbrainApiRequests = new Map([
+    [tab, buf.map(c => ({ url: 'https://api.example.com/items?page=2', method: 'GET', ts: c.ts + 200 }))],
+  ]);
+  const shimResult = d._detectApiShortcut(tab, loop, buf);
+  const chResult = AgentCh.prototype._detectApiShortcut.call({}, tab, loop, buf);
+  const fxResult = AgentFx.prototype._detectApiShortcut.call({}, tab, loop, buf);
+  assert.deepEqual(chResult, shimResult, 'chrome _detectApiShortcut diverged from the shim');
+  assert.deepEqual(fxResult, shimResult, 'firefox _detectApiShortcut diverged from the shim');
+  assert.deepEqual(chResult, fxResult, 'chrome and firefox _detectApiShortcut diverged from each other');
 });
 
 // ────────────────────────────────────────────────────────────────────────
