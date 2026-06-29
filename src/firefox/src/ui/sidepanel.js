@@ -3054,7 +3054,7 @@ function renderSubscribeError(textEl, content) {
   return true;
 }
 
-function addMessage(role, content) {
+function addMessage(role, content, { plainText = false } = {}) {
   const msgEl = document.createElement('div');
   msgEl.className = `message ${role}`;
 
@@ -3065,6 +3065,12 @@ function addMessage(role, content) {
   textEl.className = 'message-text';
   if (role === 'user') {
     textEl.textContent = content;
+  } else if (role === 'system' && plainText) {
+    // Plain-text system notices (e.g. attachment errors quoting a
+    // user-picked filename) never need HTML rendering — textContent is the
+    // safe-DOM-method sink CodeQL wants instead of innerHTML, and it sidesteps
+    // any reliance on tSystemHtml's escaping being correctly recognized.
+    textEl.textContent = content || '';
   } else if (role === 'system') {
     textEl.innerHTML = content || '';
   } else if (!renderSubscribeError(textEl, content)) {
@@ -3723,7 +3729,7 @@ async function handleAttachedFiles(fileList, tabId = currentTabId) {
     for (const file of files) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
         if (normalizeAttachmentTabId() === numericTabId) {
-          addMessage('system', tSystemHtml('sp.attach.too_large', { name: file.name }));
+          addMessage('system', t('sp.attach.too_large', { name: file.name }), { plainText: true });
         }
         continue;
       }
@@ -3731,7 +3737,7 @@ async function handleAttachedFiles(fileList, tabId = currentTabId) {
       const isPdf = file.type === 'application/pdf';
       if (!isImage && !isPdf) {
         if (normalizeAttachmentTabId() === numericTabId) {
-          addMessage('system', tSystemHtml('sp.attach.unsupported_type', { name: file.name }));
+          addMessage('system', t('sp.attach.unsupported_type', { name: file.name }), { plainText: true });
         }
         continue;
       }
@@ -3741,7 +3747,7 @@ async function handleAttachedFiles(fileList, tabId = currentTabId) {
         getPendingAttachmentsForTab(numericTabId).push({ kind: isImage ? 'image' : 'document', name: file.name, dataUrl });
       } catch {
         if (generation === getAttachmentGeneration(numericTabId) && normalizeAttachmentTabId() === numericTabId) {
-          addMessage('system', tSystemHtml('sp.attach.read_failed', { name: file.name }));
+          addMessage('system', t('sp.attach.read_failed', { name: file.name }), { plainText: true });
         }
       }
     }

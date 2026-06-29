@@ -3236,11 +3236,20 @@ test('sidepanel escapes dynamic system-message interpolation before raw HTML ins
       /function tSystemHtml\(key, params\) \{[\s\S]*?Object\.entries\(params \|\| \{\}\)[\s\S]*?safeParams\[name\] = escapeHtml\(value\);[\s\S]*?return t\(key, safeParams\);[\s\S]*?\}/,
       `${label}: dynamic system HTML helper missing`,
     );
-    assert.doesNotMatch(
-      panel,
-      /addMessage\('system',\s*t\('[^']+',\s*\{/,
-      `${label}: system messages inserted as raw HTML must not interpolate unescaped params directly`,
-    );
+    // addMessage('system', t('key', {dynamicParams})) is only safe when paired
+    // with { plainText: true } — that routes through textContent (no HTML
+    // parsing at all) instead of innerHTML, e.g. the attachment-error
+    // messages which quote a user-picked filename. Anything else hitting
+    // this shape would interpolate unescaped params straight into raw HTML.
+    const unsafeSystemCallRe = /addMessage\('system',\s*t\('[^']+',\s*\{[^;]*?\);/g;
+    let unsafeMatch;
+    while ((unsafeMatch = unsafeSystemCallRe.exec(panel))) {
+      assert.equal(
+        unsafeMatch[0].includes('plainText: true'),
+        true,
+        `${label}: system message must use { plainText: true } (textContent) when interpolating dynamic params without tSystemHtml — found: ${unsafeMatch[0].slice(0, 160)}`,
+      );
+    }
     for (const key of [
       'sp.scheduled.created',
       'sp.scheduled.needs_user_input',
